@@ -1,0 +1,1662 @@
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { 
+  getAuth, 
+  createUserWithEmailAndPassword, 
+  signInWithEmailAndPassword,     
+  signOut,
+  onAuthStateChanged,
+  signInWithCustomToken,
+  signInAnonymously
+} from 'firebase/auth';
+import { initializeApp } from 'firebase/app';
+
+// --- Firebase Initialization and Constants (Auth Only) ---
+// Initialize Firebase only for Auth purposes
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-hackathon-app-id';
+
+// --- Utility function for waiting ---
+const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+// --- COLOR PALETTE DEFINITIONS (Navy + Sky Blue + Beige - Final Stylish Version) ---
+const PALETTE = {
+    // Primary Backgrounds (Navy/Structure - L-Shape)
+    NAVY_DARK: '#1A2433',     // Main background (Deep Navy)
+    NAVY_MID: '#253245',      // Header, Sidebar, Card background
+    
+    // Center Rectangle Surface (Lighter Navy/Surface)
+    WORKSPACE_SURFACE: '#2A3A4D', // Surface to make the editor/preview "float"
+    
+    // Primary Accent Color (Sky Blue/Teal)
+    SKY_BLUE_ACCENT: '#63B3ED',  // Primary accent color (Sky Blue)
+    SKY_BLUE_HOVER: '#4299E1',   // Darker Sky Blue for hover
+    
+    // Text and Secondary Elements
+    BEIGE_TEXT: '#F3EFE0',    // Light Beige for primary text/highlights
+    NAVY_TEXT_DARK: '#1A2433', // Dark text color on light backgrounds
+    MUTED_ACCENT: '#A0BCC2',  // Muted light color for secondary text/icons
+};
+
+// --- Local Storage Keys ---
+const LOCAL_STORAGE_CONTENT_KEY = 'docsync_content';
+const LOCAL_STORAGE_HISTORY_KEY = 'docsync_history';
+const LOCAL_STORAGE_THEME_KEY = 'docsync_theme';
+
+// --- Dynamic Library Loaders ---
+
+// Mermaid Library Loader
+const loadMermaid = () => {
+  if (typeof window.mermaid === 'undefined') {
+    const script = document.createElement('script');
+    script.src = 'https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js';
+    script.onload = () => {
+      console.log('Mermaid loaded successfully.');
+      window.mermaid.initialize({ startOnLoad: true, theme: 'dark', securityLevel: 'loose' });
+    };
+    document.head.appendChild(script);
+  } else {
+    window.mermaid.initialize({ startOnLoad: true, theme: 'dark', securityLevel: 'loose' });
+  }
+};
+
+// Markdown Library Loader
+const loadMarked = () => {
+  if (typeof window.marked === 'undefined') {
+    const script = document.createElement('script');
+    script.src = 'https://cdn.jsdelivr.net/npm/marked/marked.min.js';
+    script.onload = () => {
+      console.log('Marked.js loaded successfully.');
+      window.marked.setOptions({
+        gfm: true,
+        breaks: true,
+        sanitize: true,
+      });
+    };
+    document.head.appendChild(script);
+  } else {
+    window.marked.setOptions({
+        gfm: true,
+        breaks: true,
+        sanitize: true,
+    });
+  }
+};
+
+// --- Mermaid Renderer Component ---
+const MermaidRenderer = ({ chartCode, setDiagramError, theme }) => {
+  const chartRef = useRef(null);
+
+  useEffect(() => {
+    loadMermaid();
+
+    if (window.mermaid && chartRef.current && chartCode) {
+      chartRef.current.innerHTML = '';
+      setDiagramError(null);
+
+      // Initialize with current theme (important for correct SVG colors)
+      // NOTE: Using 'dark' theme for Mermaid if main UI is dark (Navy)
+      window.mermaid.initialize({ 
+        startOnLoad: true, 
+        theme: theme === 'dark' ? 'dark' : 'default',
+        securityLevel: 'loose' 
+      });
+
+      // Render the new chart code
+      window.mermaid.render('mermaid-svg', chartCode)
+        .then(({ svg }) => {
+          chartRef.current.innerHTML = svg;
+        })
+        .catch((error) => {
+          console.error('Mermaid render error:', error);
+          // Only show the error if it's not the default parsing error
+          if (error.message.includes('No diagram found')) return;
+          setDiagramError('Diagram rendering error. Check your Mermaid syntax.');
+        });
+    }
+  }, [chartCode, setDiagramError, theme]);
+
+  // Fallback UI while loading/rendering
+  if (!chartCode) {
+    return (
+      <div className="text-gray-500 p-4 text-center">
+        Enter Mermaid code to generate a diagram (e.g., `graph TD; A--{'>'}B;`).
+      </div>
+    );
+  }
+
+  return <div ref={chartRef} className="p-4 overflow-auto rounded-b-xl" />;
+};
+
+// --- Markdown Renderer Component ---
+const MarkdownRenderer = ({ markdown, proseClass }) => {
+  const [renderedHtml, setRenderedHtml] = useState('');
+
+  useEffect(() => {
+    loadMarked();
+
+    if (window.marked) {
+      // Use marked.js to convert Markdown to HTML
+      const html = window.marked(markdown || "");
+      setRenderedHtml(html);
+    }
+  }, [markdown]);
+
+  if (!markdown) {
+    return (
+        <div className="p-3 text-center text-gray-500 italic">
+            Nothing to preview. Start writing in the Edit tab.
+        </div>
+    );
+  }
+
+  return (
+    <div 
+      className={`w-full h-full overflow-y-auto p-6 text-sm max-w-none ${proseClass}`} 
+      dangerouslySetInnerHTML={{ __html: renderedHtml }} 
+    />
+  );
+};
+
+
+// --- Login Screen Component ---
+// This component now receives a handleGuestLogin function that updates App state directly.
+const LoginScreen = ({ auth, setIsAuthenticated, setUserId, setHasCheckedAuth }) => {
+  const [teamId, setTeamId] = useState('');
+  const [password, setPassword] = useState('');
+  const [isRegistering, setIsRegistering] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(null);
+
+  // Client-side validation helper
+  const isPasswordValid = password.length >= 6;
+
+  const handleAuth = async (e) => {
+    e.preventDefault();
+    setError(null);
+    
+    if (!isPasswordValid) {
+      setError('Password should be at least 6 characters.');
+      return;
+    }
+    
+    setLoading(true);
+
+    // Use teamId as email for Firebase Auth, as Firebase requires an email format.
+    const email = teamId.toLowerCase().includes('@') ? teamId : `${teamId}@docsync.dev`;
+    
+    try {
+      if (isRegistering) {
+        // Attempt Create User
+        await createUserWithEmailAndPassword(auth, email, password);
+      } else {
+        // Attempt Sign In
+        await signInWithEmailAndPassword(auth, email, password);
+      }
+      // onAuthStateChanged listener in the App component handles setting isAuthenticated to true
+    } catch (err) {
+      console.error('Authentication Error:', err.message);
+      let friendlyError = 'An unknown error occurred.';
+
+      if (err.code === 'auth/operation-not-allowed') {
+        // If Email/Password fails due to disabled feature, inform user to use Guest Login.
+        friendlyError = 'Team login is disabled. Please use "Continue as Guest".';
+      } else if (err.code === 'auth/invalid-email') {
+        friendlyError = 'Invalid Team ID format.';
+      } else if (err.code === 'auth/wrong-password' || err.code === 'auth/user-not-found') {
+        friendlyError = 'Invalid Team ID or password.';
+      } else if (err.code === 'auth/email-already-in-use') {
+        friendlyError = 'Team ID already registered. Try logging in.';
+      } else if (err.code === 'auth/weak-password') {
+        friendlyError = 'Password should be at least 6 characters.';
+      }
+
+      setError(friendlyError);
+      setLoading(false);
+    }
+  };
+  
+  // FIX: Guarantees access by forcing local session immediately upon click.
+  const handleGuestLogin = () => {
+      setLoading(true);
+      setError(null);
+      
+      // Force App to render DocSyncWorkspace immediately with a new pseudo-ID
+      setUserId('GuestUser-' + crypto.randomUUID());
+      setIsAuthenticated(true); 
+      setHasCheckedAuth(true); // Signal that the auth check is complete and successful
+  };
+
+  // Color assignments
+  const primaryBg = PALETTE.NAVY_DARK;
+  const cardBg = PALETTE.NAVY_MID;
+  const inputBg = PALETTE.NAVY_DARK;
+  const primaryText = PALETTE.BEIGE_TEXT; // Beige is primary text
+  const secondaryText = PALETTE.MUTED_ACCENT; // Muted for secondary text/labels
+  const accentColor = PALETTE.BEIGE_TEXT; // Beige for primary button/h1
+  const accentColorHover = PALETTE.SKY_BLUE_ACCENT; // Sky Blue for button hover/active
+  const guestAccent = PALETTE.SKY_BLUE_ACCENT;
+
+
+  return (
+    // Updated background to NAVY_DARK
+    <div className="flex items-center justify-center min-h-screen overflow-hidden relative" style={{ backgroundColor: primaryBg }}>
+      {/* --- ANIMATED GRADIENT BACKGROUND (Subtle, Stylish Blur) --- */}
+      <style>
+        {`
+        @keyframes subtleShift {
+            0% { background-position: 0% 0%; }
+            50% { background-position: 100% 100%; }
+            100% { background-position: 0% 0%; }
+        }
+        .animated-bg-login {
+            background: radial-gradient(circle at 10% 20%, ${PALETTE.SKY_BLUE_ACCENT}40, transparent 40%),
+                        radial-gradient(circle at 80% 90%, ${PALETTE.BEIGE_TEXT}30, transparent 50%),
+                        radial-gradient(circle at 40% 50%, ${PALETTE.SKY_BLUE_ACCENT}50, transparent 60%),
+                        ${PALETTE.NAVY_DARK};
+            background-size: 400% 400%;
+            animation: subtleShift 35s ease infinite; /* Slow, professional animation */
+        }
+        `}
+      </style>
+      <div className="absolute inset-0 z-0 animated-bg-login"></div>
+      {/* --- ANIMATED GRADIENT BACKGROUND END --- */}
+
+
+      {/* Login Card - Corrected className redundancy here */}
+      <div className="z-10 w-full max-w-md p-8 m-4 backdrop-blur-md bg-opacity-90 border rounded-2xl shadow-2xl transition duration-500" style={{ backgroundColor: cardBg, borderColor: PALETTE.NAVY_MID }}>
+        <div className="text-center mb-8">
+          <h1 className="text-4xl font-extrabold" style={{ color: accentColor }}>DocSync</h1>
+          <p className="mt-2" style={{ color: secondaryText }}>The collaborative workspace for developers.</p>
+        </div>
+
+        <form onSubmit={handleAuth} className="space-y-6">
+          <div className="relative">
+            <label className="block text-sm font-medium mb-1" style={{ color: secondaryText }} htmlFor="teamId">Team ID (or Email)</label>
+            <input
+              id="teamId"
+              type="text"
+              value={teamId}
+              onChange={(e) => setTeamId(e.target.value)}
+              placeholder="e.g., syncsquad"
+              className="w-full px-4 py-3 border rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition duration-300 placeholder-gray-500"
+              style={{ backgroundColor: inputBg, color: primaryText, borderColor: PALETTE.NAVY_DARK }}
+            />
+          </div>
+
+          <div className="relative">
+            <label className="block text-sm font-medium mb-1" style={{ color: secondaryText }} htmlFor="password">Password</label>
+            <input
+              id="password"
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="••••••••"
+              className="w-full px-4 py-3 border rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition duration-300 placeholder-gray-500"
+              style={{ backgroundColor: inputBg, color: primaryText, borderColor: PALETTE.NAVY_DARK }}
+            />
+          </div>
+
+          {error && (
+            <div className="p-3 text-sm font-medium text-red-300 bg-red-900 rounded-xl border border-red-700 shadow-inner">
+              {error}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={loading || !teamId || !password}
+            className="w-full flex items-center justify-center px-4 py-3 text-lg font-semibold rounded-xl shadow-lg transition duration-300 transform hover:scale-[1.01] disabled:opacity-50 disabled:shadow-none"
+            style={{ backgroundColor: accentColor, color: PALETTE.NAVY_TEXT_DARK, boxShadow: `0 4px 6px -1px ${accentColor}90, 0 2px 4px -2px ${accentColor}90` }}
+          >
+            {loading ? (
+              <svg className="animate-spin h-5 w-5 mr-3" viewBox="0 0 24 24" style={{ color: PALETTE.NAVY_TEXT_DARK }}><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
+            ) : isRegistering ? 'Register New Team' : 'Login to Workspace'}
+          </button>
+        </form>
+        
+        {/* Guest Login Option */}
+        <div className="mt-6">
+            <div className="flex items-center space-x-2 my-4">
+                <hr className="flex-grow" style={{ borderColor: PALETTE.NAVY_DARK }} />
+                <span className="text-sm" style={{ color: secondaryText }}>OR</span>
+                <hr className="flex-grow" style={{ borderColor: PALETTE.NAVY_DARK }} />
+            </div>
+            <button
+                onClick={handleGuestLogin}
+                disabled={loading}
+                className="w-full px-4 py-3 text-lg font-semibold rounded-xl shadow-lg transition duration-300 transform hover:scale-[1.01] disabled:opacity-50"
+                style={{ backgroundColor: cardBg, color: guestAccent, border: `2px solid ${guestAccent}` }}
+            >
+                Continue as Guest
+            </button>
+        </div>
+
+
+        <div className="mt-6 text-center">
+          <button
+            onClick={() => { setIsRegistering(!isRegistering); setError(null); }}
+            className="text-sm transition duration-300"
+            style={{ color: guestAccent }}
+          >
+            {isRegistering ? 'Already have a Team ID? Log In' : 'Need a Team ID? Register Now'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// --- Modals ---
+
+// Version History Modal Component
+const VersionHistoryModal = ({ isDark, content, codeContent, mermaidCode, userId, onClose }) => {
+  const [versions, setVersions] = useState([]);
+  const [loadingHistory, setLoadingHistory] = useState(true);
+
+  const fetchVersions = useCallback(() => {
+    setLoadingHistory(true);
+    try {
+      const storedHistory = JSON.parse(localStorage.getItem(LOCAL_STORAGE_HISTORY_KEY) || '[]');
+      
+      let fetchedVersions = storedHistory.map(version => ({
+        ...version,
+        createdAt: new Date(version.timestamp).toLocaleString(),
+        sortDate: new Date(version.timestamp).getTime(),
+      }));
+      
+      // Manually sort by time descending in memory
+      fetchedVersions.sort((a, b) => b.sortDate - a.sortDate);
+
+      setVersions(fetchedVersions);
+    } catch (error) {
+      console.error("Error fetching version history from localStorage:", error);
+    } finally {
+      setLoadingHistory(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchVersions();
+  }, [fetchVersions]);
+
+  const handleRestore = (version) => {
+    try {
+      const dataToRestore = {
+        content: version.content,
+        codeContent: version.codeContent,
+        mermaidCode: version.mermaidCode,
+      };
+      
+      // Overwrite main content in localStorage
+      localStorage.setItem(LOCAL_STORAGE_CONTENT_KEY, JSON.stringify(dataToRestore));
+
+      // Force page reload to apply changes (simplest way to update main app state)
+      window.location.reload(); 
+    } catch (e) {
+      console.error('Error restoring document:', e);
+    }
+  };
+
+  // Color scheme updates
+  const modalBg = PALETTE.NAVY_DARK;
+  const headerBg = PALETTE.NAVY_MID;
+  const tableBg = PALETTE.NAVY_MID;
+  const textClass = PALETTE.BEIGE_TEXT;
+  const secondaryTextClass = PALETTE.MUTED_ACCENT;
+  const borderColor = PALETTE.NAVY_MID;
+
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-70 backdrop-blur-sm" onClick={onClose}>
+      <div 
+        className={`w-full max-w-4xl max-h-[90vh] rounded-xl shadow-2xl flex flex-col overflow-hidden`}
+        style={{ backgroundColor: modalBg, color: textClass }}
+        onClick={e => e.stopPropagation()}
+      >
+        {/* Modal Header */}
+        <div className={`flex justify-between items-center p-4 border-b`} style={{ backgroundColor: headerBg, borderColor: borderColor }}>
+          <h2 className="text-xl font-bold" style={{ color: PALETTE.BEIGE_TEXT }}>Version History (Local Snapshots)</h2>
+          <button onClick={onClose} className={`p-2 rounded-full transition`} style={{ color: textClass, backgroundColor: `${PALETTE.NAVY_MID}80` }}>
+            <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+          </button>
+        </div>
+
+        {/* Modal Body */}
+        <div className="p-4 overflow-y-auto flex-grow">
+          <p className="mb-4 text-sm" style={{ color: secondaryTextClass }}>
+            Current document is saved to your browser's local storage. This history only exists on your computer.
+          </p>
+          {loadingHistory ? (
+            <div className="text-center p-8">Loading history...</div>
+          ) : versions.length === 0 ? (
+            <div className="text-center p-8" style={{ color: secondaryTextClass }}>No previous versions found. Start editing to create snapshots.</div>
+          ) : (
+            <table className={`min-w-full rounded-lg overflow-hidden`} style={{ backgroundColor: tableBg }}>
+              <thead className={`text-xs uppercase`} style={{ backgroundColor: headerBg, color: secondaryTextClass }}>
+                <tr>
+                  <th className="px-4 py-2 text-left">Snapshot Time</th>
+                  <th className="px-4 py-2 text-left">Author ID</th>
+                  <th className="px-4 py-2 text-left">Size</th>
+                  <th className="px-4 py-2 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {versions.map((version, index) => (
+                  <tr key={version.timestamp} className={`border-t transition`} style={{ borderColor: borderColor, backgroundColor: index % 2 === 0 ? tableBg : PALETTE.NAVY_DARK }}>
+                    <td className="px-4 py-2 text-sm font-medium">{version.createdAt}</td>
+                    <td className="px-4 py-2 text-xs font-mono">{version.updatedBy.substring(0, 8)}...</td>
+                    <td className="px-4 py-2 text-xs">{version.content.length} chars</td>
+                    <td className="px-4 py-2 text-right">
+                      <button 
+                        onClick={() => handleRestore(version)}
+                        className="px-3 py-1 text-xs font-semibold rounded-lg transition"
+                        style={{ backgroundColor: PALETTE.BEIGE_TEXT, color: PALETTE.NAVY_TEXT_DARK }}
+                      >
+                        Restore & Reload
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+
+        {/* Modal Footer */}
+        <div className={`p-3 border-t text-right text-xs`} style={{ backgroundColor: headerBg, borderColor: borderColor, color: secondaryTextClass }}>
+          Local browser storage used for persistence.
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// Templates Modal Component
+const TemplatesModal = ({ isDark, onClose, onApply }) => {
+  // Mock Template Data
+  const templates = [
+    { title: "Project Readme (Markdown)", type: "Document", content: "# Project Name\n\n## Overview\nShort description of the project.\n\n## Setup\n```bash\nnpm install\n```\n\n## License\n(MIT License)" },
+    { title: "Flowchart Diagram", type: "Mermaid", content: "flowchart TD\n    A[User] --> B{API Call?}\n    B -- Yes --> C(Process Data)\n    C --> D[Database]\n    B -- No --> E[Error]" },
+    { title: "Meeting Notes", type: "Document", content: "## Meeting Title: [Date]\n\n### Attendees\n- [Name 1]\n- [Name 2]\n\n### Decisions\n- [Decision 1]\n\n### Action Items\n- [Task: Owner, Due Date]" },
+    { title: "TypeScript Snippet", type: "Code", content: "interface User {\n  id: number;\n  name: string;\n  role: 'admin' | 'user';\n}\n\nconst newUser: User = {\n  id: 1,\n  name: 'SyncSquad Bot',\n  role: 'admin'\n};" }
+  ];
+
+  // Color scheme updates
+  const modalBg = PALETTE.NAVY_DARK;
+  const headerBg = PALETTE.NAVY_MID;
+  const cardBg = PALETTE.NAVY_MID;
+  const textClass = PALETTE.BEIGE_TEXT;
+  const secondaryTextClass = PALETTE.MUTED_ACCENT;
+  const borderColor = PALETTE.NAVY_MID;
+
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-70 backdrop-blur-sm" onClick={onClose}>
+      <div 
+        className={`w-full max-w-3xl max-h-[90vh] rounded-xl shadow-2xl flex flex-col overflow-hidden`}
+        style={{ backgroundColor: modalBg, color: textClass }}
+        onClick={e => e.stopPropagation()}
+      >
+        <div className={`flex justify-between items-center p-4 border-b`} style={{ backgroundColor: headerBg, borderColor: borderColor }}>
+          <h2 className="text-xl font-bold" style={{ color: PALETTE.BEIGE_TEXT }}>Ready-to-Use Templates</h2>
+          <button onClick={onClose} className={`p-2 rounded-full transition`} style={{ color: textClass, backgroundColor: `${PALETTE.NAVY_MID}80` }}>
+            <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+          </button>
+        </div>
+        
+        <div className="p-6 overflow-y-auto grid grid-cols-2 gap-4">
+          {templates.map((template, index) => (
+            <div key={index} className={`p-4 rounded-xl transition cursor-pointer border`} style={{ borderColor: borderColor, backgroundColor: cardBg, color: textClass }}>
+              <span className="text-xs font-semibold uppercase px-2 py-0.5 rounded-full" style={{ backgroundColor: `${PALETTE.BEIGE_TEXT}30`, color: PALETTE.NAVY_TEXT_DARK }}>
+                {template.type}
+              </span>
+              <h3 className="text-lg font-bold mt-2 mb-1">{template.title}</h3>
+              <p className="text-sm line-clamp-2 italic" style={{ color: secondaryTextClass }}>{template.content.substring(0, 80)}...</p>
+              <button 
+                className="mt-3 px-3 py-1 text-xs font-semibold rounded-lg transition"
+                onClick={() => onApply(template)}
+                style={{ backgroundColor: PALETTE.BEIGE_TEXT, color: PALETTE.NAVY_TEXT_DARK }}
+              >
+                Use Template
+              </button>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// Sharing Modal
+const SharingModal = ({ isDark, onClose }) => {
+    // Color scheme updates
+    const modalBg = PALETTE.NAVY_DARK;
+    const headerBg = PALETTE.NAVY_MID;
+    const cardBg = PALETTE.NAVY_MID;
+    const textClass = PALETTE.BEIGE_TEXT;
+    const secondaryTextClass = PALETTE.MUTED_ACCENT;
+    const borderColor = PALETTE.NAVY_MID;
+
+    const [access, setAccess] = useState('private'); // 'private', 'team', 'public'
+    const [role, setRole] = useState('editor'); // 'viewer', 'editor', 'admin'
+
+    return (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-70 backdrop-blur-sm" onClick={onClose}>
+            <div 
+                className={`w-full max-w-xl rounded-xl shadow-2xl flex flex-col overflow-hidden`}
+                style={{ backgroundColor: modalBg, color: textClass }}
+                onClick={e => e.stopPropagation()}
+            >
+                <div className={`flex justify-between items-center p-4 border-b`} style={{ backgroundColor: headerBg, borderColor: borderColor }}>
+                    <h2 className="text-xl font-bold" style={{ color: PALETTE.BEIGE_TEXT }}>Sharing & Permissions</h2>
+                    <button onClick={onClose} className={`p-2 rounded-full transition`} style={{ color: textClass, backgroundColor: `${PALETTE.NAVY_MID}80` }}>
+                        <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+                    </button>
+                </div>
+                
+                <div className="p-6 space-y-6">
+                    {/* Share Link */}
+                    <div className="space-y-2">
+                        <label className="block text-sm font-medium" style={{ color: secondaryTextClass }}>Shareable Link</label>
+                        <div className="flex">
+                            <input 
+                                type="text"
+                                readOnly
+                                value="https://docsync.dev/doc/syncsquad-project"
+                                className={`flex-grow px-4 py-2 text-sm rounded-l-lg border-r-0 focus:outline-none`}
+                                style={{ backgroundColor: cardBg, color: textClass, borderColor: borderColor }}
+                            />
+                            <button className="px-4 py-2 text-sm font-semibold rounded-r-lg transition" style={{ backgroundColor: PALETTE.BEIGE_TEXT, color: PALETTE.NAVY_TEXT_DARK }}>
+                                Copy Link
+                            </button>
+                        </div>
+                    </div>
+
+                    {/* Access Level Toggle */}
+                    <div className="space-y-2">
+                        <label className="block text-sm font-medium" style={{ color: secondaryTextClass }}>Document Access</label>
+                        <div className="flex space-x-2">
+                            {['private', 'team', 'public'].map(option => (
+                                <button
+                                    key={option}
+                                    onClick={() => setAccess(option)}
+                                    className={`px-4 py-2 text-sm font-medium rounded-lg transition border`}
+                                    style={{ 
+                                        backgroundColor: access === option ? PALETTE.BEIGE_TEXT : cardBg, 
+                                        color: access === option ? PALETTE.NAVY_TEXT_DARK : secondaryTextClass,
+                                        borderColor: borderColor 
+                                    }}
+                                >
+                                    {option.charAt(0).toUpperCase() + option.slice(1)}
+                                </button>
+                            ))}
+                        </div>
+                    </div>
+                    
+                    {/* Role-Based Permissions */}
+                    <div className="space-y-2">
+                        <label className="block text-sm font-medium" style={{ color: secondaryTextClass }}>Default Team Role</label>
+                        <div className="flex space-x-2">
+                            {['viewer', 'editor', 'admin'].map(option => (
+                                <button
+                                    key={option}
+                                    onClick={() => setRole(option)}
+                                    className={`px-4 py-2 text-sm font-medium rounded-lg transition border`}
+                                    style={{ 
+                                        backgroundColor: role === option ? PALETTE.BEIGE_TEXT : cardBg, 
+                                        color: role === option ? PALETTE.NAVY_TEXT_DARK : secondaryTextClass,
+                                        borderColor: borderColor
+                                    }}
+                                >
+                                    {option.charAt(0).toUpperCase() + option.slice(1)}
+                                </button>
+                            ))}
+                        </div>
+                    </div>
+
+                    <div className="p-3 text-sm rounded-lg bg-yellow-600/30" style={{ color: PALETTE.MUTED_ACCENT, border: `1px solid ${PALETTE.BEIGE_TEXT}` }}>
+                        *Note: Advanced user management and group invites would be implemented here.*
+                    </div>
+                </div>
+            </div>
+        </div>
+    );
+};
+
+// Comments Modal
+const CommentsModal = ({ isDark, onClose }) => {
+    // Color scheme updates
+    const modalBg = PALETTE.NAVY_DARK;
+    const headerBg = PALETTE.NAVY_MID;
+    const commentBg = PALETTE.NAVY_MID;
+    const textClass = PALETTE.BEIGE_TEXT;
+    const secondaryTextClass = PALETTE.MUTED_ACCENT;
+    const borderColor = PALETTE.NAVY_MID;
+
+
+    const mockComments = [
+        { id: 1, user: 'LJ', text: 'This diagram needs an API endpoint call block added.', time: '2m ago' },
+        { id: 2, user: 'AY', text: 'Agreed. @LJ, can you draft that snippet?', time: '1m ago' },
+    ];
+
+    return (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-70 backdrop-blur-sm" onClick={onClose}>
+            <div 
+                className={`w-full max-w-lg rounded-xl shadow-2xl flex flex-col overflow-hidden`}
+                style={{ backgroundColor: modalBg, color: textClass }}
+                onClick={e => e.stopPropagation()}
+            >
+                <div className={`flex justify-between items-center p-4 border-b`} style={{ backgroundColor: headerBg, borderColor: borderColor }}>
+                    <h2 className="text-xl font-bold" style={{ color: PALETTE.BEIGE_TEXT }}>Rich Comments & Annotations</h2>
+                    <button onClick={onClose} className={`p-2 rounded-full transition`} style={{ color: textClass, backgroundColor: `${PALETTE.NAVY_MID}80` }}>
+                        <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+                    </button>
+                </div>
+                
+                <div className="p-6 overflow-y-auto space-y-4">
+                    <p className="text-sm" style={{ color: secondaryTextClass }}>
+                        This modal simulates viewing threaded conversations linked to document text or code blocks.
+                    </p>
+                    
+                    {mockComments.map(comment => (
+                        <div key={comment.id} className={`p-3 rounded-lg shadow-sm`} style={{ backgroundColor: commentBg }}>
+                            <div className="flex justify-between items-center text-xs font-semibold mb-1">
+                                <span style={{ color: PALETTE.SKY_BLUE_ACCENT }}>{comment.user}</span>
+                                <span style={{ color: secondaryTextClass }}>{comment.time}</span>
+                            </div>
+                            <p className="text-sm">{comment.text}</p>
+                            <button className="mt-1 text-xs hover:underline" style={{ color: PALETTE.SKY_BLUE_ACCENT }}>Reply</button>
+                        </div>
+                    ))}
+                    
+                    <textarea 
+                        placeholder="Add a new comment..."
+                        className={`w-full p-3 text-sm rounded-lg resize-none focus:outline-none h-24 border`}
+                        style={{ backgroundColor: PALETTE.NAVY_DARK, color: textClass, borderColor: borderColor }}
+                    />
+                    <div className="text-right">
+                        <button className="px-4 py-2 text-sm font-semibold rounded-lg transition" style={{ backgroundColor: PALETTE.BEIGE_TEXT, color: PALETTE.NAVY_TEXT_DARK }}>
+                            Post Comment
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    );
+};
+
+// --- Settings Modal Component ---
+const SettingsModal = ({ userId, onClose, toggleTheme, activeUsers, layoutMode, setLayoutMode, showSidebar, setShowSidebar, showFooter, setShowFooter }) => {
+    const [activeTab, setActiveTab] = useState('Activity');
+    const isDark = true; // Fixed dark mode for modal background clarity
+
+    // Color scheme updates
+    const modalBg = PALETTE.NAVY_DARK;
+    const headerBg = PALETTE.NAVY_MID;
+    const sidebarBg = PALETTE.NAVY_MID;
+    const contentBg = PALETTE.NAVY_DARK;
+    const itemBg = PALETTE.NAVY_MID;
+    const textClass = PALETTE.BEIGE_TEXT;
+    const secondaryTextClass = PALETTE.MUTED_ACCENT;
+    const borderColor = PALETTE.NAVY_MID;
+
+
+    const renderTabContent = () => {
+        switch (activeTab) {
+            case 'Activity':
+                return (
+                    <div className="p-6 space-y-6">
+                        <h3 className="text-xl font-bold" style={{ color: PALETTE.BEIGE_TEXT }}>Activity & Real-time Presence (Mock)</h3>
+                        <p className="text-sm" style={{ color: secondaryTextClass }}>
+                            (Real-time functionality is disabled due to environmental permission blocks, but this demonstrates the mock feed.)
+                        </p>
+                        
+                        <div className="space-y-4">
+                            <h4 className='text-sm font-semibold uppercase' style={{ color: secondaryTextClass }}>Active Collaborators</h4>
+                            {activeUsers.map((user, index) => (
+                                <div key={index} className='flex items-center space-x-3 p-3 rounded-lg' style={{ backgroundColor: PALETTE.NAVY_MID }}>
+                                    <div className='bg-emerald-500 w-3 h-3 rounded-full animate-pulse' title="Live"></div>
+                                    <span className='font-medium' style={{ color: PALETTE.BEIGE_TEXT }}>User {user.name}</span>
+                                    <span className='text-xs font-mono' style={{ color: PALETTE.SKY_BLUE_ACCENT }}>
+                                        is in {user.activeWorkspace}
+                                    </span>
+                                </div>
+                            ))}
+                        </div>
+
+                        <div className="space-y-4">
+                            <h4 className='text-xs font-semibold uppercase pt-4 border-t' style={{ borderColor: borderColor, color: secondaryTextClass }}>Recent Edits</h4>
+                            {[
+                                { user: 'VA', action: 'edited Document', time: '1m ago' },
+                                { user: 'PR', action: 'updated Mermaid', time: '5m ago' },
+                                { user: 'LJ', action: 'commented on Code', time: '10m ago' },
+                            ].map((item, index) => (
+                                <div key={index} className='flex justify-between text-sm p-2 rounded-lg' style={{ backgroundColor: PALETTE.NAVY_MID }}>
+                                    <span className='font-medium' style={{ color: secondaryTextClass }}>User {item.user} {item.action}</span>
+                                    <span style={{ color: secondaryTextClass }}>{item.time}</span>
+                                </div>
+                            ))}
+                        </div>
+                    </div>
+                );
+            case 'Display':
+                return (
+                    <div className="p-6 space-y-6">
+                        <h3 className="text-xl font-bold" style={{ color: PALETTE.BEIGE_TEXT }}>Theme & Display (L-Shape/Structure)</h3>
+                        
+                        {/* Theme Toggle */}
+                        <div className={`p-4 rounded-lg flex justify-between items-center border`} style={{ backgroundColor: itemBg, borderColor: borderColor }}>
+                            <div>
+                                <h4 className="font-medium">Interface Theme</h4>
+                                <p className="text-sm" style={{ color: secondaryTextClass }}>Customize the look and feel of DocSync.</p>
+                            </div>
+                            <button
+                                onClick={toggleTheme}
+                                className="px-4 py-2 text-sm font-semibold rounded-lg transition"
+                                style={{ backgroundColor: PALETTE.BEIGE_TEXT, color: PALETTE.NAVY_TEXT_DARK }}
+                            >
+                                {isDark ? 'Switch to Light' : 'Switch to Dark'}
+                            </button>
+                        </div>
+                        
+                        {/* Sidebar Width Info */}
+                        <div className={`p-4 rounded-lg flex justify-between items-center border`} style={{ backgroundColor: itemBg, borderColor: borderColor }}>
+                            <div>
+                                <h4 className="font-medium">Sidebar Width</h4>
+                                <p className="text-sm" style={{ color: secondaryTextClass }}>Drag the handle between the sidebar and editor to resize.</p>
+                            </div>
+                            <span className="text-lg" style={{ color: PALETTE.SKY_BLUE_ACCENT }}>Resizable</span>
+                        </div>
+                    </div>
+                );
+            case 'Layout':
+                return (
+                    <div className="p-6 space-y-6">
+                        <h3 className="text-xl font-bold" style={{ color: PALETTE.BEIGE_TEXT }}>Editor Layout Preferences</h3>
+
+                        {/* Split/Fullscreen Toggle */}
+                        <div className={`p-4 rounded-lg flex justify-between items-center border`} style={{ backgroundColor: itemBg, borderColor: borderColor }}>
+                            <div>
+                                <h4 className="font-medium">Workspace View Mode</h4>
+                                <p className="text-sm" style={{ color: secondaryTextClass }}>Toggle between dual-pane split view and focused fullscreen.</p>
+                            </div>
+                            <div className="flex space-x-2">
+                                <button
+                                    onClick={() => setLayoutMode('split')}
+                                    className={`px-3 py-1 text-sm font-medium rounded-lg transition`}
+                                    style={{ 
+                                        backgroundColor: layoutMode === 'split' ? PALETTE.BEIGE_TEXT : PALETTE.NAVY_MID,
+                                        color: layoutMode === 'split' ? PALETTE.NAVY_TEXT_DARK : PALETTE.BEIGE_TEXT,
+                                    }}
+                                >
+                                    Split View
+                                </button>
+                                <button
+                                    onClick={() => setLayoutMode('fullscreen')}
+                                    className={`px-3 py-1 text-sm font-medium rounded-lg transition`}
+                                    style={{ 
+                                        backgroundColor: layoutMode === 'fullscreen' ? PALETTE.BEIGE_TEXT : PALETTE.NAVY_MID,
+                                        color: layoutMode === 'fullscreen' ? PALETTE.NAVY_TEXT_DARK : PALETTE.BEIGE_TEXT,
+                                    }}
+                                >
+                                    Fullscreen
+                                </button>
+                            </div>
+                        </div>
+
+                        {/* Panel Visibility */}
+                        <div className="space-y-4">
+                            <h4 className='text-sm font-semibold uppercase' style={{ color: secondaryTextClass }}>Panel Visibility</h4>
+                            
+                            {/* Sidebar Toggle */}
+                            <div className={`p-4 rounded-lg flex justify-between items-center border`} style={{ backgroundColor: itemBg, borderColor: borderColor }}>
+                                <label htmlFor="toggle-sidebar" className="font-medium cursor-pointer">
+                                    Show Left Navigation Sidebar (Ctrl/Cmd + \)
+                                </label>
+                                <input 
+                                    id="toggle-sidebar"
+                                    type="checkbox"
+                                    checked={showSidebar}
+                                    onChange={() => setShowSidebar(prev => !prev)}
+                                    className="h-5 w-5 rounded focus:ring-indigo-500"
+                                    style={{ color: PALETTE.SKY_BLUE_ACCENT }}
+                                />
+                            </div>
+
+                            {/* Footer Toggle */}
+                            <div className={`p-4 rounded-lg flex justify-between items-center border`} style={{ backgroundColor: itemBg, borderColor: borderColor }}>
+                                <label htmlFor="toggle-footer" className="font-medium cursor-pointer">
+                                    Show Bottom Status Bar (Save Status, Connection)
+                                </label>
+                                <input 
+                                    id="toggle-footer"
+                                    type="checkbox"
+                                    checked={showFooter}
+                                    onChange={() => setShowFooter(prev => !prev)}
+                                    className="h-5 w-5 rounded focus:ring-indigo-500"
+                                    style={{ color: PALETTE.SKY_BLUE_ACCENT }}
+                                />
+                            </div>
+                        </div>
+                    </div>
+                );
+            case 'Account':
+                return (
+                    <div className="p-6 space-y-6">
+                        <h3 className="text-xl font-bold" style={{ color: PALETTE.BEIGE_TEXT }}>User & Account Management</h3>
+                        
+                        <div className={`p-4 rounded-lg space-y-2 border`} style={{ backgroundColor: itemBg, borderColor: borderColor }}>
+                            <h4 className="font-medium">Your User ID</h4>
+                            <p className="text-sm font-mono break-all" style={{ color: secondaryTextClass }}>{userId}</p>
+                        </div>
+                        
+                        <div className={`p-4 rounded-lg space-y-2 border`} style={{ backgroundColor: itemBg, borderColor: borderColor }}>
+                            <h4 className="font-medium">API Tokens & Webhooks (Mock)</h4>
+                            <p className="text-sm" style={{ color: secondaryTextClass }}>Generate personal access tokens for third-party tools.</p>
+                            <button className="px-3 py-1 text-xs font-semibold rounded-lg transition" style={{ backgroundColor: PALETTE.BEIGE_TEXT, color: PALETTE.NAVY_TEXT_DARK }}>
+                                Generate Token (Mock)
+                            </button>
+                        </div>
+                    </div>
+                );
+            default:
+                return null;
+        }
+    };
+
+    return (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-70 backdrop-blur-sm" onClick={onClose}>
+            <div 
+                className={`w-full max-w-4xl max-h-[90vh] rounded-xl shadow-2xl flex overflow-hidden`}
+                style={{ backgroundColor: modalBg, color: textClass }}
+                onClick={e => e.stopPropagation()}
+            >
+                {/* Modal Sidebar (Tabs) */}
+                <div className={`w-64 flex-shrink-0 p-4 border-r`} style={{ backgroundColor: sidebarBg, borderColor: borderColor }}>
+                    <h2 className="text-2xl font-bold mb-6" style={{ color: PALETTE.BEIGE_TEXT }}>Settings</h2>
+                    <nav className="space-y-1">
+                        {['Activity', 'Display', 'Layout', 'Account'].map(tab => (
+                            <button
+                                key={tab}
+                                onClick={() => setActiveTab(tab)}
+                                className={`w-full text-left p-3 rounded-lg font-medium transition duration-150`}
+                                style={{ 
+                                    backgroundColor: activeTab === tab ? PALETTE.BEIGE_TEXT : 'transparent',
+                                    color: activeTab === tab ? PALETTE.NAVY_TEXT_DARK : PALETTE.BEIGE_TEXT,
+                                }}
+                            >
+                                {tab === 'Activity' ? 'Activity & Presence' : tab === 'Display' ? 'Theme & Display' : tab === 'Layout' ? 'Editor Layout' : 'User Management'}
+                            </button>
+                        ))}
+                    </nav>
+                </div>
+
+                {/* Modal Content */}
+                <div className={`flex-grow overflow-y-auto`} style={{ backgroundColor: contentBg }}>
+                    <div className={`flex justify-end p-2 border-b`} style={{ backgroundColor: headerBg, borderColor: borderColor }}>
+                        <button onClick={onClose} className={`p-2 rounded-full transition`} style={{ color: textClass, backgroundColor: `${PALETTE.NAVY_MID}80` }}>
+                            <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+                        </button>
+                    </div>
+                    {renderTabContent()}
+                </div>
+            </div>
+        </div>
+    );
+};
+
+// --- Main DocSync App Component (Workspace) ---
+const DocSyncWorkspace = ({ userId, handleSignOut }) => { // Removed 'db' prop
+  const [theme, setTheme] = useState(localStorage.getItem(LOCAL_STORAGE_THEME_KEY) || 'dark'); // Load theme from local storage
+  const [content, setContent] = useState('');
+  const [codeContent, setCodeContent] = useState('');
+  const [mermaidCode, setMermaidCode] = useState('');
+
+  const [activeWorkspace, setActiveWorkspace] = useState('Document'); 
+  const [editorMode, setEditorMode] = useState('Edit');
+  const [loading, setLoading] = useState(true);
+  const [isSaving, setIsSaving] = useState(false);
+  const [diagramError, setDiagramError] = useState(null);
+  const [sidebarWidth, setSidebarWidth] = useState(256); 
+  const [showOnboarding, setShowOnboarding] = useState(true);
+  const [showHistory, setShowHistory] = useState(false);
+  const [showTemplates, setShowTemplates] = useState(false);
+  const [showSharing, setShowSharing] = useState(false); 
+  const [showComments, setShowComments] = useState(false); 
+  const [showSettings, setShowSettings] = useState(false); 
+  const [searchTerm, setSearchTerm] = useState(''); 
+  
+  // Layout States
+  const [layoutMode, setLayoutMode] = useState('split'); 
+  const [showSidebar, setShowSidebar] = useState(true); 
+  const [showFooter, setShowFooter] = useState(true); 
+
+
+  // MOCK DATA: Simulating collaborator presence 
+  const [activeUsers] = useState([
+    { userId: 'MOCK-VA', activeWorkspace: 'Document', name: 'VA' },
+    { userId: 'MOCK-LJ', activeWorkspace: 'Mermaid', name: 'LJ' },
+    { userId: 'MOCK-PR', activeWorkspace: 'Code', name: 'PR' },
+  ]);
+
+  // --- Initial Load from localStorage ---
+  useEffect(() => {
+    try {
+        const storedContent = localStorage.getItem(LOCAL_STORAGE_CONTENT_KEY);
+        if (storedContent) {
+            const data = JSON.parse(storedContent);
+            setContent(data.content || '');
+            setCodeContent(data.codeContent || '// JavaScript Code Snippet\nfunction calculateHackathonScore(idea, execution) {\n  return idea * 0.4 + execution * 0.6;\n}');
+            setMermaidCode(data.mermaidCode || 'graph TD\n    A[Start] --> B(Process)\n    B --> C{Decision?}\n    C -- Yes --> D[End]\n    C -- No --> B');
+        }
+        setLoading(false);
+    } catch (e) {
+        console.error("Error loading content from localStorage:", e);
+        setLoading(false);
+    }
+  }, []);
+  
+  // --- Theme Toggler (Updates localStorage) ---
+  const toggleTheme = () => {
+    setTheme(prevTheme => {
+        const newTheme = prevTheme === 'dark' ? 'light' : 'dark';
+        localStorage.setItem(LOCAL_STORAGE_THEME_KEY, newTheme);
+        return newTheme;
+    });
+  };
+
+  // --- Resizing Logic ---
+  const startResizing = useCallback((e) => {
+    e.preventDefault();
+    document.addEventListener('mousemove', resize);
+    document.addEventListener('mouseup', stopResizing);
+  }, []);
+
+  const resize = useCallback((e) => {
+    // Calculate new width, clamping between a minimum (150px) and maximum (400px)
+    const newWidth = Math.max(150, Math.min(e.clientX, 400));
+    setSidebarWidth(newWidth);
+  }, []);
+
+  const stopResizing = useCallback(() => {
+    document.removeEventListener('mousemove', resize);
+    document.removeEventListener('mouseup', stopResizing);
+  }, [resize]);
+
+
+  // --- Keyboard Shortcuts ---
+  useEffect(() => {
+    const handleKeyDown = (e) => {
+      const isModifier = e.ctrlKey || e.metaKey; 
+
+      if (isModifier) {
+        // Ctrl/Cmd + F: Focus Search
+        if (e.key === 'f') {
+            e.preventDefault();
+            document.getElementById('quick-search')?.focus();
+        }
+
+        // Ctrl/Cmd + P: Toggle Preview Mode
+        if (e.key === 'p' && activeWorkspace !== 'Code') {
+          e.preventDefault();
+          setEditorMode(prev => (prev === 'Edit' ? 'Preview' : 'Edit'));
+        } 
+        
+        // Ctrl/Cmd + Backslash: Toggle Sidebar
+        if (e.key === '\\') {
+          e.preventDefault();
+          setShowSidebar(prev => !prev);
+        }
+
+        // Ctrl/Cmd + 1, 2, 3: Switch Workspaces
+        else if (e.key === '1') {
+          e.preventDefault();
+          setActiveWorkspace('Document');
+          setEditorMode('Edit'); 
+        } else if (e.key === '2') {
+          e.preventDefault();
+          setActiveWorkspace('Mermaid');
+          setEditorMode('Preview'); 
+        } else if (e.key === '3') {
+          e.preventDefault();
+          setActiveWorkspace('Code');
+          setEditorMode('Edit'); 
+        }
+      } 
+    };
+
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [activeWorkspace]);
+
+
+  // --- Local Save Handler (Replaces Firestore Save) ---
+  const handleSave = useCallback(async (isInitial = false) => {
+    if (loading) return;
+
+    setIsSaving(true);
+    const dataToSave = {
+      content,
+      codeContent, 
+      mermaidCode,
+      updatedAt: new Date().toISOString(),
+      updatedBy: userId || 'anonymous',
+    };
+
+    try {
+      // 1. Save main content to localStorage
+      localStorage.setItem(LOCAL_STORAGE_CONTENT_KEY, JSON.stringify(dataToSave));
+
+      // 2. Save history snapshot to localStorage
+      if (!isInitial) {
+          const history = JSON.parse(localStorage.getItem(LOCAL_STORAGE_HISTORY_KEY) || '[]');
+          // Limit history size to prevent running out of localStorage space
+          const newHistory = [{...dataToSave, timestamp: new Date().toISOString()}, ...history.slice(0, 10)]; 
+          localStorage.setItem(LOCAL_STORAGE_HISTORY_KEY, JSON.stringify(newHistory));
+      }
+    } catch (e) {
+      console.error('Error writing document to localStorage: ', e);
+    } finally {
+        // Simulate network delay
+        await delay(300); 
+        setIsSaving(false);
+    }
+  }, [content, codeContent, mermaidCode, loading, userId]); 
+
+  // Debounced effect for saving changes after user stops typing
+  useEffect(() => {
+    if (loading) return; 
+
+    const timer = setTimeout(() => {
+      handleSave();
+    }, 1000); 
+
+    return () => clearTimeout(timer); 
+  }, [content, codeContent, mermaidCode, loading, handleSave]); 
+
+
+  // --- UI Handlers ---
+  const handleContentChange = (e) => {
+    setContent(e.target.value);
+  };
+
+  const handleCodeContentChange = (e) => {
+    setCodeContent(e.target.value);
+  };
+
+  const handleMermaidCodeChange = (e) => {
+    setMermaidCode(e.target.value);
+  };
+
+  const applyTemplate = (template) => {
+    if (template.type === 'Document') setContent(template.content);
+    if (template.type === 'Code') setCodeContent(template.content);
+    if (template.type === 'Mermaid') setMermaidCode(template.content);
+    
+    // Automatically switch to the relevant workspace
+    setActiveWorkspace(template.type === 'Document' ? 'Document' : template.type === 'Code' ? 'Code' : 'Mermaid');
+    setEditorMode('Edit');
+    setShowTemplates(false);
+  };
+
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center min-h-screen text-gray-300" style={{ backgroundColor: PALETTE.NAVY_DARK }}>
+        <svg className="animate-spin h-5 w-5 mr-3" viewBox="0 0 24 24" style={{ color: PALETTE.SKY_BLUE_ACCENT }}>
+          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+          <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
+        Loading Workspace...
+      </div>
+    );
+  }
+
+  // Base theme classes
+  const isDark = theme === 'dark';
+  
+  // Dynamic color assignments based on PALETTE
+  const bgClass = isDark ? PALETTE.NAVY_DARK : '#F3F4F6'; // L-shape background
+  const headerClass = isDark ? PALETTE.NAVY_MID : 'bg-white';
+  const sidebarClass = isDark ? PALETTE.NAVY_MID : 'bg-white';
+  const footerClass = isDark ? PALETTE.NAVY_MID : 'bg-white';
+  const workspaceBg = isDark ? PALETTE.WORKSPACE_SURFACE : '#F3F4F6'; // Center Rectangle Background
+  const editorBg = isDark ? PALETTE.NAVY_DARK : 'white';
+  const editorBorder = isDark ? PALETTE.NAVY_MID : '#D1D5DB'; // Gray 300 equivalent
+  const proseClass = isDark ? 'prose-invert' : 'prose';
+  const sidebarHoverClass = isDark ? 'hover:bg-gray-700' : 'hover:bg-gray-200';
+  
+  const primaryText = isDark ? PALETTE.BEIGE_TEXT : PALETTE.NAVY_TEXT_DARK;
+  const secondaryText = isDark ? PALETTE.MUTED_ACCENT : '#6B7280'; // Gray 500 equivalent
+  const accentColor = PALETTE.BEIGE_TEXT; // Beige for primary action/highlight
+  const accentColorHover = PALETTE.SKY_BLUE_ACCENT; // Sky Blue for button hover/active
+  const navAccent = PALETTE.SKY_BLUE_ACCENT; // Sky Blue for sidebar icons/small accents
+
+  // Layout Classes
+  const isFullscreen = layoutMode === 'fullscreen';
+
+  // --- Render Editor/Preview Pane Content ---
+  const renderEditorPane = () => {
+    const isMermaid = activeWorkspace === 'Mermaid';
+    const isCode = activeWorkspace === 'Code';
+    const isDocument = activeWorkspace === 'Document';
+    
+    let currentValue, handleChange, placeholder, syntaxLabel, editorFontClass;
+
+    if (isMermaid) {
+        currentValue = mermaidCode;
+        handleChange = handleMermaidCodeChange;
+        placeholder = "Enter your Mermaid syntax here (e.g., graph TD; A-->B;)";
+        syntaxLabel = 'Mermaid Syntax';
+        editorFontClass = 'font-monospace';
+    } else if (isCode) {
+        currentValue = codeContent;
+        handleChange = handleCodeContentChange;
+        placeholder = "// Start writing your collaborative code snippet here. Changes sync live.";
+        syntaxLabel = 'Code Editor';
+        editorFontClass = 'font-monospace';
+    } else { // Document (Block structure simulation)
+        currentValue = content;
+        handleChange = handleContentChange;
+        placeholder = "Start writing your documentation here. Use Markdown for formatting, and code blocks for code snippets.";
+        syntaxLabel = 'Markdown/MDX Ready';
+        editorFontClass = 'font-sans';
+    }
+
+    // --- Block Drag & Drop Simulation ---
+    const renderDocumentBlocks = () => {
+        
+        // This is a placeholder for the Document Editor that shows how the block structure would look
+        if (isDocument && editorMode === 'Edit') {
+            return (
+                <div className="p-4 space-y-2 overflow-y-auto h-full">
+                    {/* Mock Block 1 */}
+                    <div className={`group p-3 rounded-xl border relative shadow-xl transition hover:shadow-2xl h-full`}
+                         style={{ borderColor: editorBorder, backgroundColor: editorBg }}
+                         draggable onDragStart={(e) => { e.dataTransfer.setData("text/plain", "block-id-1"); }}
+                    >
+                        {/* Drag Handle */}
+                        <span className="absolute top-1/2 -left-8 transform -translate-y-1/2 text-gray-600 cursor-grab opacity-0 group-hover:opacity-100 transition duration-200">
+                            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 6h16M4 12h16M4 18h16"></path></svg>
+                        </span>
+                        
+                        <textarea
+                            value={currentValue}
+                            onChange={handleChange}
+                            placeholder={placeholder}
+                            className={`w-full h-full resize-none focus:outline-none text-sm leading-relaxed`}
+                            style={{ backgroundColor: editorBg, color: primaryText, fontFamily: 'monospace' }}
+                            spellCheck="false"
+                        />
+                         <span style={{ color: navAccent }} className='text-xs'>[Document Block 1: Main Content]</span>
+                    </div>
+
+                    <div className='p-3 text-center text-sm italic' style={{ color: secondaryText }}>
+                        (Simulated Block structure for Drag & Drop functionality)
+                    </div>
+                </div>
+            );
+        }
+        
+        // Default text area for Code/Mermaid/Document Preview
+        return (
+            <textarea
+              value={currentValue}
+              onChange={handleChange}
+              placeholder={placeholder}
+              className={`w-full h-full p-4 resize-none focus:outline-none text-sm leading-relaxed ${editorFontClass}`}
+              style={{ backgroundColor: editorBg, color: primaryText, fontFamily: 'monospace' }}
+              spellCheck="false"
+            />
+        );
+    }
+
+
+    return (
+      <div className={`flex-grow border rounded-xl overflow-hidden shadow-2xl flex flex-col ${isFullscreen ? 'w-full' : (layoutMode === 'split' ? 'w-1/2' : 'w-full')}`} style={{ borderColor: editorBorder }}>
+        {/* Editor Toolbar (Formatting tools hidden for simplicity, but implied here) */}
+        <div className={`flex justify-between items-center flex-shrink-0 p-3 border-b`} style={{ backgroundColor: headerClass, borderColor: editorBorder }}>
+          <div className="flex space-x-2">
+            <button
+                onClick={() => setEditorMode('Edit')}
+                className={`px-3 py-1 text-sm font-medium rounded-lg transition ${
+                    editorMode === 'Edit' ? 'text-white shadow-md' : `hover:text-white ${sidebarHoverClass}`
+                }`}
+                style={{ 
+                    backgroundColor: editorMode === 'Edit' ? navAccent : 'transparent',
+                    color: editorMode === 'Edit' ? primaryText : secondaryText 
+                }}
+                title="Toggle Edit Mode (Ctrl/Cmd + P)"
+            >
+                {isDocument ? 'Blocks/Edit' : `${activeWorkspace} Code`}
+            </button>
+            <button
+                onClick={() => setEditorMode('Preview')}
+                disabled={isCode} 
+                className={`px-3 py-1 text-sm font-medium rounded-lg transition disabled:opacity-50 disabled:cursor-not-allowed ${
+                    editorMode === 'Preview' && !isCode ? 'text-white shadow-md' : `hover:text-white ${sidebarHoverClass}`
+                }`}
+                style={{ 
+                    backgroundColor: editorMode === 'Preview' && !isCode ? navAccent : 'transparent',
+                    color: editorMode === 'Preview' && !isCode ? primaryText : secondaryText 
+                }}
+                title={isCode ? 'No Preview for Code' : 'Toggle Live Preview (Ctrl/Cmd + P)'}
+            >
+                {isCode ? 'Live Code' : 'Live Preview'}
+            </button>
+          </div>
+          <span className="text-xs" style={{ color: secondaryText }}>
+            {syntaxLabel}
+          </span>
+        </div>
+
+        {/* Editor Area */}
+        <div className={`flex-grow overflow-hidden relative`} style={{ backgroundColor: editorBg }}>
+          {editorMode === 'Edit' || isCode ? (
+            // Render the editor block simulation or default textarea
+            renderDocumentBlocks()
+          ) : (
+            // Fullscreen Preview (only if in fullscreen mode and previewing)
+            <div className={`w-full h-full overflow-y-auto text-sm ${editorBg} ${proseClass} max-w-none`}>
+              {isMermaid ? (
+                <>
+                  {diagramError && (
+                    <div className="p-3 mb-4 bg-red-800 text-white text-sm rounded-lg font-mono">
+                      ERROR: {diagramError}
+                    </div>
+                  )}
+                  <MermaidRenderer chartCode={mermaidCode} setDiagramError={setDiagramError} theme={theme} />
+                </>
+              ) : (
+                // Markdown Renderer for Document Preview
+                <MarkdownRenderer markdown={content} proseClass={proseClass} />
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+  
+  const renderPreviewPane = () => {
+    const isMermaid = activeWorkspace === 'Mermaid';
+
+    // Preview Pane is only shown in 'split' view mode
+    if (layoutMode !== 'split' || isFullscreen) return null;
+
+    // Also hide if in Mermaid workspace and in Edit mode (Mermaid preview is not side-by-side)
+    if (isMermaid && editorMode === 'Edit') return null;
+
+    // Also hide if in Document/Code and in Edit mode (Preview needs Edit to be OFF)
+    if (!isMermaid && editorMode === 'Edit') return null;
+    
+    // Fallback if the only visible workspace is the editor (e.g. Code in split mode)
+    if (activeWorkspace === 'Code') return null; 
+
+    return (
+      <div className={`flex-grow border rounded-xl overflow-hidden shadow-2xl flex flex-col w-1/2`} style={{ borderColor: editorBorder }}>
+        {/* Preview Toolbar */}
+        <div className={`flex justify-between items-center flex-shrink-0 p-3 border-b`} style={{ backgroundColor: headerClass, borderColor: editorBorder }}>
+            <h4 className="text-sm font-bold" style={{ color: secondaryText }}>{isMermaid ? 'Live Diagram' : 'Rendered Document'}</h4>
+            <span className="text-xs" style={{ color: navAccent }}>Live Render</span>
+        </div>
+
+        {/* Preview Content */}
+        <div className={`flex-grow overflow-hidden relative w-full`} style={{ backgroundColor: editorBg, color: primaryText }}>
+            {isMermaid ? (
+                <>
+                    {diagramError && (
+                        <div className="p-3 mb-4 bg-red-800 text-white text-sm rounded-lg font-mono">
+                            ERROR: {diagramError}
+                        </div>
+                    )}
+                    <MermaidRenderer chartCode={mermaidCode} setDiagramError={setDiagramError} theme={theme} />
+                </>
+            ) : (
+                <MarkdownRenderer markdown={content} proseClass={proseClass} />
+            )}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className={`flex flex-col h-screen font-inter`} style={{ backgroundColor: bgClass, color: primaryText }}>
+      
+      {/* Modals */}
+      {showHistory && <VersionHistoryModal 
+        isDark={isDark} 
+        content={content}
+        codeContent={codeContent}
+        mermaidCode={mermaidCode}
+        userId={userId}
+        onClose={() => setShowHistory(false)} 
+      />}
+      {showTemplates && <TemplatesModal 
+        isDark={isDark} 
+        onApply={applyTemplate} 
+        onClose={() => setShowTemplates(false)} 
+      />}
+      {showSharing && <SharingModal isDark={isDark} onClose={() => setShowSharing(false)} />}
+      {showComments && <CommentsModal isDark={isDark} onClose={() => setShowComments(false)} />}
+      {showSettings && <SettingsModal 
+        userId={userId} 
+        onClose={() => setShowSettings(false)} 
+        toggleTheme={toggleTheme}
+        activeUsers={activeUsers}
+        layoutMode={layoutMode}
+        setLayoutMode={setLayoutMode}
+        showSidebar={showSidebar}
+        setShowSidebar={setShowSidebar}
+        showFooter={showFooter}
+        setShowFooter={setShowFooter}
+      />}
+      
+      {/* Header/Toolbar (Persistent Area) */}
+      <header className={`flex-shrink-0 p-3 border-b shadow-md`} style={{ backgroundColor: headerClass, borderColor: editorBorder }}>
+        <div className="flex items-center justify-between max-w-full mx-auto">
+          <h1 className="text-xl font-bold" style={{ color: accentColor }}>DocSync <span className="text-sm font-light" style={{ color: secondaryText }}>| Collaborative Documentation</span></h1>
+          
+          {/* Quick Search and Filter */}
+          <div className="relative mx-6 w-1/3 min-w-[200px]">
+            <input 
+              id="quick-search"
+              type="text"
+              placeholder="Quick Search (Ctrl/Cmd + F)"
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              className={`w-full py-2 pl-10 pr-4 text-sm rounded-xl transition border focus:ring-2`}
+              style={{ 
+                  backgroundColor: isDark ? PALETTE.NAVY_DARK : 'white', 
+                  color: primaryText, 
+                  borderColor: editorBorder,
+                  '--tw-ring-color': PALETTE.BEIGE_TEXT 
+              }}
+            />
+            <svg className="absolute left-3 top-1/2 transform -translate-y-1/2 w-4 h-4" style={{ color: secondaryText }} fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path></svg>
+          </div>
+
+
+          {/* Real-time Collaborator Indicators & Team Access */}
+          <div className="flex items-center space-x-6">
+            
+            {/* Third-Party Integration Placeholder */}
+            <button className={`p-2 rounded-full transition duration-300`} style={{ color: secondaryText, backgroundColor: isDark ? PALETTE.NAVY_DARK : 'transparent' }} title="Integrate with Slack/Jira (Mock)">
+                <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6h2m4-6h2m2 4h2m-6 4h2m-4 2h2m-2-4h2m-2 4h2m-4-2h2m-2-4h2"></path></svg>
+            </button>
+            
+            <div className="flex -space-x-2">
+              {/* Active User Avatars */}
+              {activeUsers.map((user) => {
+                const colorMap = {
+                    'Document': navAccent, 
+                    'Mermaid': PALETTE.MUTED_ACCENT, 
+                    'Code': '#38B2AC'      
+                };
+                const userColor = colorMap[user.activeWorkspace] || PALETTE.MUTED_ACCENT;
+
+                return (
+                    <div 
+                        key={user.userId} 
+                        className={`w-8 h-8 rounded-full border-2 flex items-center justify-center text-xs font-semibold shadow-lg cursor-pointer transition transform hover:scale-110`}
+                        style={{ backgroundColor: userColor, borderColor: headerClass, color: PALETTE.NAVY_TEXT_DARK }}
+                        title={`User ${user.name} is in ${user.activeWorkspace}`}
+                    >
+                        {user.name}
+                    </div>
+                );
+              })}
+            </div>
+            
+            <button 
+                onClick={() => setShowSharing(true)}
+                className="text-sm px-3 py-1 border rounded-lg font-medium transition shadow-sm"
+                style={{ borderColor: accentColor, color: accentColor, backgroundColor: isDark ? PALETTE.NAVY_DARK : 'transparent' }}
+            >
+                Share / Access
+            </button>
+            
+            {/* Settings Button (New) */}
+            <button
+                onClick={() => setShowSettings(true)}
+                className={`p-2 rounded-full transition duration-300`}
+                style={{ color: secondaryText, backgroundColor: isDark ? PALETTE.NAVY_DARK : 'transparent' }}
+                title="Settings & Activity Feed"
+            >
+                <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35-.398 1.637-2.193 2.193-3.35.426-.826 1.543-.94 3.31 0 3.35-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35.398-1.637 2.193-2.193 3.35-.426.826-1.543.94-3.31 0-3.35zM12 15a3 3 0 100-6 3 3 0 000 6z"></path></svg>
+            </button>
+
+            <button
+                onClick={handleSignOut}
+                className="text-sm px-3 py-1 bg-red-600 hover:bg-red-700 rounded-lg text-white font-medium transition shadow-md"
+            >
+                Logout
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Onboarding Tip (Dismissible) */}
+      {showOnboarding && (
+          <div className={`p-3 text-sm flex justify-between items-center flex-shrink-0`} style={{ backgroundColor: PALETTE.NAVY_MID, color: PALETTE.BEIGE_TEXT }}>
+              <span>
+                  💡 **Onboarding Tip:** Use **Ctrl/Cmd + 1/2/3** to quickly switch workspaces and **Ctrl/Cmd + P** to toggle preview mode. **Ctrl/Cmd + F** focuses the search bar! Use **Ctrl/Cmd + \** to toggle the sidebar.
+              </span>
+              <button 
+                  onClick={() => setShowOnboarding(false)} 
+                  className={`p-1 rounded-full transition`}
+                  style={{ color: PALETTE.MUTED_ACCENT, backgroundColor: `${PALETTE.NAVY_DARK}80` }}
+                  title="Dismiss tip"
+              >
+                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+              </button>
+          </div>
+      )}
+      
+      {/* Main Content Area (Sidebar + Workspace) */}
+      <div className="flex flex-grow overflow-hidden">
+        
+        {/* Persistent Sidebar (Navigation & Tools) */}
+        {showSidebar && (
+            <>
+                <aside 
+                    className={`flex flex-col flex-shrink-0 p-4 border-r space-y-4`}
+                    style={{ width: sidebarWidth + 'px', backgroundColor: sidebarClass, borderColor: editorBorder }}
+                >
+                    <h2 className="text-sm font-semibold uppercase" style={{ color: secondaryText }}>Workspaces</h2>
+                    <nav className="space-y-1">
+                        {/* Workspace Buttons */}
+                        {['Document', 'Mermaid', 'Code'].map(ws => (
+                            <button
+                                key={ws}
+                                onClick={() => { setActiveWorkspace(ws); setEditorMode(ws === 'Mermaid' ? 'Preview' : 'Edit'); }}
+                                className={`w-full text-left p-2 rounded-lg transition duration-150 flex items-center justify-between space-x-2`}
+                                style={{
+                                    backgroundColor: activeWorkspace === ws ? accentColor : 'transparent',
+                                    color: activeWorkspace === ws ? PALETTE.NAVY_TEXT_DARK : PALETTE.BEIGE_TEXT,
+                                }}
+                                title={`${ws} Workspace (Ctrl/Cmd + ${ws === 'Document' ? '1' : ws === 'Mermaid' ? '2' : '3'})`}
+                            >
+                                <div className='flex items-center space-x-2'>
+                                    {ws === 'Document' && <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path></svg>}
+                                    {ws === 'Mermaid' && <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 12h.01M12 12h.01M16 12h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>}
+                                    {ws === 'Code' && <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4"></path></svg>}
+                                    <span>{ws} {ws === 'Mermaid' ? 'Diagram' : 'Editor'}</span>
+                                </div>
+                                <span className="text-xs" style={{ color: activeWorkspace === ws ? PALETTE.NAVY_TEXT_DARK : navAccent }}>⌘{ws === 'Document' ? '1' : ws === 'Mermaid' ? '2' : '3'}</span>
+                            </button>
+                        ))}
+                    </nav>
+
+                    <div className='flex flex-col space-y-2 pt-4 border-t' style={{ borderColor: editorBorder }}>
+                        <h2 className="text-sm font-semibold uppercase" style={{ color: secondaryText }}>Tools & Feedback</h2>
+                        <button
+                            onClick={() => setShowTemplates(true)}
+                            className={`w-full text-left p-2 rounded-lg transition duration-150 flex items-center space-x-2`}
+                            style={{ color: PALETTE.MUTED_ACCENT }}
+                            title="Access ready-made templates"
+                        >
+                            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 19V6a2 2 0 00-2-2H5a2 2 0 00-2 2v13a2 2 0 002 2h4zm0 0a2 2 0 012-2h4a2 2 0 002 2m-6 0h6m-6 0h-4m2-4h2m-4 0h4m2 0h-4m-2 0h-4m-2-4h4m-2 0h2m-4 0h4m2 0h-4m-2-4h4m-2 0h2m-4 0h4m2 0h-4"></path></svg>
+                            <span>Templates</span>
+                        </button>
+                        <button
+                            onClick={() => setShowComments(true)}
+                            className={`w-full text-left p-2 rounded-lg transition duration-150 flex items-center space-x-2`}
+                            style={{ color: PALETTE.MUTED_ACCENT }}
+                            title="Rich Comments and Annotations"
+                        >
+                            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-4 4v-4z"></path></svg>
+                            <span>Comments (Mock)</span>
+                        </button>
+                    </div>
+                </aside>
+
+                {/* Resizer Handle */}
+                <div 
+                    onMouseDown={startResizing}
+                    className={`w-1 cursor-col-resize flex-shrink-0 ${isDark ? 'hover:bg-indigo-500' : 'hover:bg-indigo-500'}`}
+                    style={{ backgroundColor: editorBorder }}
+                    title="Drag to resize sidebar"
+                />
+            </>
+        )}
+        
+        {/* Dynamic Workspace (Editor/Preview Pane) */}
+        <div className={`flex-grow flex p-4 space-x-4`} style={{ backgroundColor: workspaceBg }}>
+            {renderEditorPane()}
+            {layoutMode === 'split' && renderPreviewPane()}
+        </div>
+      </div>
+      
+      {/* Bottom Status Bar */}
+      {showFooter && (
+          <footer className={`flex-shrink-0 flex justify-between items-center px-4 py-2 text-xs border-t`} style={{ backgroundColor: footerClass, borderColor: editorBorder, color: secondaryText }}>
+              <div className="flex items-center space-x-4">
+                  <span className={`flex items-center space-x-1 ${isSaving ? 'text-yellow-400 animate-pulse' : 'text-emerald-400'}`}>
+                      <svg className="w-3 h-3" fill="currentColor" viewBox="0 0 20 20" xmlns="http://www.w3.org/2000/svg"><path d="M10 2a8 8 0 100 16 8 8 0 000-16zM8 9a1 1 0 000 2h4a1 1 0 100-2H8z"></path></svg>
+                      <span>{isSaving ? 'Saving to local storage...' : 'Local Save OK'}</span>
+                  </span>
+                  <span className="flex items-center space-x-1">
+                      <svg className="w-3 h-3" style={{ color: navAccent }} fill="currentColor" viewBox="0 0 20 20" xmlns="http://www.w3.org/2000/svg"><path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM4.322 14.881A8.002 8.002 0 0010 18a7.97 7.97 0 005.678-2.119l-3.356-3.356A4.001 4.001 0 0010 12a4.001 4.001 0 00-2.322 1.206l-3.356 3.356z" clipRule="evenodd"></path></svg>
+                      <span title={`Full User ID: ${userId}`}>User Session ID: {userId.substring(0, 8)}...</span>
+                  </span>
+              </div>
+              <div className="flex items-center space-x-4">
+                  <button 
+                    onClick={() => setShowHistory(true)}
+                    className={`flex items-center space-x-1 hover:text-white transition`}
+                    style={{ color: secondaryText }}
+                  >
+                      {/* Icon for Version History */}
+                      <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 0012 4.002v.75m0 3.5v.75m0 3.5v.75m0 3.5v.75m0 3.5v.75M5.293 16.707A8.002 8.002 0 0112 4.002v.75m-7.418 9.382l-3.356-3.357-3.357-3.357zM12 20a8 8 0 007.414-4.293l-3.357-3.357-3.357 3.357z"></path></svg>
+                      <span>Version History (Local)</span>
+                  </button>
+              </div>
+          </footer>
+      )}
+      
+    </div>
+  );
+};
+
+
+// --- Top-Level App Component ---
+const App = () => {
+    const [isAuthenticated, setIsAuthenticated] = useState(false);
+    const [userId, setUserId] = useState(null);
+    const [auth, setAuth] = useState(null);
+    const [isFirebaseReady, setIsFirebaseReady] = useState(false);
+    const [hasCheckedAuth, setHasCheckedAuth] = useState(false);
+
+
+    // Firebase Initialization and Authentication Listener
+    useEffect(() => {
+        if (Object.keys(firebaseConfig).length === 0) {
+            console.error('Firebase config is missing.');
+            // Simulate initialization complete to proceed to login screen
+            setAuth(getAuth(initializeApp({ apiKey: 'mock' })));
+            setUserId('LocalUser-' + crypto.randomUUID());
+            setHasCheckedAuth(true);
+            setIsFirebaseReady(true);
+            return;
+        }
+
+        const app = initializeApp(firebaseConfig);
+        const firebaseAuth = getAuth(app);
+        
+        setAuth(firebaseAuth);
+        setIsFirebaseReady(true);
+        
+        const unsubscribe = onAuthStateChanged(firebaseAuth, (user) => {
+             // Case: User is found (explicitly logged in or via anonymous fallback).
+            if (user) {
+                setUserId(user.uid);
+                setIsAuthenticated(true);
+            }
+
+            // --- FIX: Logic to force Login screen OR Auto-Login if initialToken is present ---
+            if (initialAuthToken) {
+                 // Custom token is present on initial load. We must sign out to force login screen view first.
+                 // This ensures the LoginScreen is always seen on first load if a token is present.
+                 signOut(firebaseAuth).then(() => {
+                    // Assign a pseudo-ID and force LoginScreen view.
+                    setUserId('LocalUser-' + crypto.randomUUID());
+                    setIsAuthenticated(false);
+                    setHasCheckedAuth(true);
+                 }).catch(error => {
+                    console.error("Forced sign-out during token check failed:", error);
+                    // Fallback to showing login screen anyway
+                    setUserId('LocalUser-' + crypto.randomUUID());
+                    setIsAuthenticated(false);
+                    setHasCheckedAuth(true);
+                 });
+                 return; // Crucial: Stop here to avoid processing other states below
+            }
+            
+            // Case: No authenticated user found and no initial token (normal path after manual logout or no prior session).
+            if (!user) {
+                // Assign pseudo-ID for local storage and force LoginScreen.
+                setUserId('LocalUser-' + crypto.randomUUID()); 
+                setIsAuthenticated(false); 
+            }
+            
+            setHasCheckedAuth(true); 
+        });
+
+        return () => unsubscribe();
+    }, []);
+
+    const handleSignOut = async () => {
+        if (auth) {
+            try {
+                // FIX: Explicitly sign out to clear the Firebase session AND force a page reload.
+                await signOut(auth);
+                window.location.reload(); 
+            } catch (error) {
+                console.error("Error signing out:", error);
+            }
+        }
+    };
+
+    if (!isFirebaseReady || !hasCheckedAuth) {
+        // Show loading screen while Firebase services are initializing OR while waiting for onAuthStateChanged's first callback.
+        return (
+            <div className="flex items-center justify-center min-h-screen text-gray-300" style={{ backgroundColor: PALETTE.NAVY_DARK }}>
+                <svg className="animate-spin h-5 w-5 mr-3" viewBox="0 0 24 24" style={{ color: PALETTE.SKY_BLUE_ACCENT }}>
+                  <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                  <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
+                Initializing Service...
+            </div>
+        );
+    }
+    
+    // NOTE: The DocSyncWorkspace will load content from localStorage immediately upon mount
+    return isAuthenticated && userId ? (
+        // User is authenticated (either explicitly logged in or via anonymous fallback), show the main application
+        <DocSyncWorkspace userId={userId} handleSignOut={handleSignOut} />
+    ) : (
+        // User is not authenticated, show the login screen
+        <LoginScreen auth={auth} setIsAuthenticated={setIsAuthenticated} setUserId={setUserId} setHasCheckedAuth={setHasCheckedAuth} />
+    );
+};
+
+export default App;
